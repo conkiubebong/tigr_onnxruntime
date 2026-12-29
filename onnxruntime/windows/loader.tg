@@ -1,0 +1,41 @@
+# Loads onnxruntime.dll from the path the caller gives and returns its OrtApi table.
+# The library stays loaded for the life of the process: ONNX Runtime does not support unloading.
+import mem
+
+
+@extern("C", dll="kernel32.dll")
+def LoadLibraryExW(path: list[u16], file: int, flags: u32) -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetProcAddress(module: int, name: list[u8]) -> int:
+    pass
+
+
+@extern("C", indirect=True)
+def _get_base(code: int) -> int:
+    pass
+
+
+@extern("C", indirect=True)
+def _get_api(code: int, version: u32) -> int:
+    pass
+
+
+def load_api(dll_path: str, version: int) -> int:
+    """The OrtApi table of API `version`, or a negative code: -1 the DLL cannot be loaded,
+    -2 it is not ONNX Runtime, -3 it is older than `version`. `dll_path` must be absolute."""
+    # LOAD_WITH_ALTERED_SEARCH_PATH: the dependencies come from the directory of the DLL
+    module: int = LoadLibraryExW(dll_path.replace("/", "\\").encode_utf16z(), 0, u32(8))
+    if module == 0:
+        return -1
+    entry: int = GetProcAddress(module, "OrtGetApiBase".encode_utf8z())
+    if entry == 0:
+        return -2
+    base: int = _get_base(entry)
+    # OrtApiBase.GetApi is the first field
+    api: int = _get_api(mem.read_u64(base), u32(version))
+    if api == 0:
+        return -3
+    return api

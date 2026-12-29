@@ -1,0 +1,235 @@
+# Session and Tensor on a small model built here: several inputs and outputs, float32 and int64,
+# a dynamic dimension, a non-ASCII path, errors and repeated open/close. Needs no downloaded model.
+#   daomai run --path <repo> tests/test_session.tg <absolute onnxruntime.dll> <work dir>
+import sys
+
+from onnxruntime import Session, Tensor, OrtError, FLOAT32, INT64, float_tensor, int64_tensor
+
+
+# --- a minimal protobuf writer for the ONNX file ---
+
+def _varint(out: list[u8], value: int) -> None:
+    v: int = value
+    while v >= 128:
+        out.append(u8((v & 127) | 128))
+        v >>= 7
+    out.append(u8(v))
+
+
+def _int(out: list[u8], field: int, value: int) -> None:
+    _varint(out, field << 3)
+    _varint(out, value)
+
+
+def _bytes(out: list[u8], field: int, data: list[u8]) -> None:
+    _varint(out, (field << 3) | 2)
+    _varint(out, len(data))
+    for b in data:
+        out.append(b)
+
+
+def _text(out: list[u8], field: int, text: str) -> None:
+    raw: list[u8] = text.encode_utf8z()
+    raw.pop()
+    _bytes(out, field, raw)
+
+
+@extern("C", dll="kernel32.dll")
+def CreateFileW(path: list[u16], access: u32, share: u32, security: int, how: u32, flags: u32, template: int) -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def WriteFile(h: int, buf: list[u8], n: u32, written: list[u32], ov: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def CloseHandle(handle: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcess() -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def K32GetProcessMemoryInfo(process: int, counters: list[u8], size: u32) -> i32:
+    pass
+
+
+def _private_bytes() -> int:
+    counters: list[u8] = bytearray(72)
+    K32GetProcessMemoryInfo(GetCurrentProcess(), counters, u32(72))
+    return counters.read_u64_le(56)
+
+
+def _write(path: str, data: list[u8]) -> None:
+    # GENERIC_WRITE, CREATE_ALWAYS
+    file: int = CreateFileW(path.encode_utf16z(), u32(0x40000000), u32(0), 0, u32(2), u32(0), 0)
+    _require(file != -1, "cannot create " + path)
+    done: list[u32] = [u32(0)]
+    WriteFile(file, data, u32(len(data)), done, 0)
+    CloseHandle(file)
+    _require(int(done[0]) == len(data), "short write")
+
+
+def _value_info(graph: list[u8], field: int, name: str, elem: int, dynamic: bool) -> None:
+    dim: list[u8] = []
+    if dynamic:
+        _text(dim, 2, "n")
+    else:
+        _int(dim, 1, 1)
+    shape: list[u8] = []
+    _bytes(shape, 1, dim)
+    tensor: list[u8] = []
+    _int(tensor, 1, elem)
+    _bytes(tensor, 2, shape)
+    kind: list[u8] = []
+    _bytes(kind, 1, tensor)
+    info: list[u8] = []
+    _text(info, 1, name)
+    _bytes(info, 2, kind)
+    _bytes(graph, field, info)
+
+
+def _node(graph: list[u8], op: str, a: str, b: str, out: str, to: int) -> None:
+    node: list[u8] = []
+    _text(node, 1, a)
+    if b != "":
+        _text(node, 1, b)
+    _text(node, 2, out)
+    _text(node, 4, op)
+    if to != 0:
+        attribute: list[u8] = []
+        _text(attribute, 1, "to")
+        _int(attribute, 3, to)
+        _int(attribute, 20, 2)
+        _bytes(node, 5, attribute)
+    _bytes(graph, 1, node)
+
+
+def _model() -> list[u8]:
+    """y = x + float(k) + bias, z = k + k; x, k, y, z have the dynamic length n, bias has 1."""
+    graph: list[u8] = []
+    _node(graph, "Cast", "k", "", "kf", FLOAT32)
+    _node(graph, "Add", "x", "kf", "t", 0)
+    _node(graph, "Add", "t", "bias", "y", 0)
+    _node(graph, "Add", "k", "k", "z", 0)
+    _text(graph, 2, "g")
+    _value_info(graph, 11, "x", FLOAT32, True)
+    _value_info(graph, 11, "k", INT64, True)
+    _value_info(graph, 11, "bias", FLOAT32, False)
+    _value_info(graph, 12, "y", FLOAT32, True)
+    _value_info(graph, 12, "z", INT64, True)
+    opset: list[u8] = []
+    _int(opset, 2, 13)
+    model: list[u8] = []
+    _int(model, 1, 8)
+    _bytes(model, 7, graph)
+    _bytes(model, 8, opset)
+    return model
+
+
+def _require(ok: bool, what: str) -> None:
+    if not ok:
+        print("FAIL:", what)
+        sys.exit(1)
+
+
+def _feeds(n: int, seed: int) -> list[Tensor]:
+    x: list[float] = []
+    k: list[int] = []
+    for i in range(n):
+        x.append(float(i) * 0.5)
+        k.append(seed + i)
+    # deliberately not in model order: inputs are matched by name
+    feeds: list[Tensor] = []
+    feeds.append(float_tensor("bias", [1], [0.25]))
+    feeds.append(int64_tensor("k", [n], k))
+    feeds.append(float_tensor("x", [n], x))
+    return feeds
+
+
+def _check_run(session: Session, n: int, seed: int) -> None:
+    out: list[Tensor] = session.run(_feeds(n, seed))
+    _require(len(out) == 2, "output count")
+    _require(out[0].name == "y" and out[0].dtype == FLOAT32, "y type")
+    _require(out[1].name == "z" and out[1].dtype == INT64, "z type")
+    _require(len(out[0].shape) == 1 and out[0].shape[0] == n, "y shape")
+    _require(len(out[0].floats) == n and len(out[1].ints) == n, "lengths")
+    for i in range(n):
+        _require(out[0].floats[i] == float(i) * 0.5 + float(seed + i) + 0.25, "y value")
+        _require(out[1].ints[i] == 2 * (seed + i), "z value")
+
+
+def _expect_error(session: Session, feeds: list[Tensor], part: str) -> None:
+    message: str = ""
+    try:
+        session.run(feeds)
+    except OrtError as e:
+        message = e.message + ""
+    _require(message.find(part) >= 0, "expected an error with '" + part + "', got '" + message + "'")
+
+
+def _open_error(dll: str, model: str, part: str) -> None:
+    message: str = ""
+    try:
+        session: Session = Session(dll, model)
+        session.close()
+    except OrtError as e:
+        message = e.message + ""
+    _require(message.find(part) >= 0, "expected an open error with '" + part + "', got '" + message + "'")
+
+
+def main() -> None:
+    _require(len(sys.argv) == 3, "arguments: <onnxruntime.dll> <work dir>")
+    dll: str = sys.argv[1]
+    path: str = sys.argv[2] + "/mô hình nhỏ.onnx"
+    _write(path, _model())
+
+    session: Session = Session(dll, path, 1)
+    _require(len(session.input_names) == 3 and session.input_names[0] == "x", "input names")
+    _require(len(session.output_names) == 2 and session.output_names[1] == "z", "output names")
+    _check_run(session, 4, 10)
+    _check_run(session, 1000, -7)
+    _check_run(session, 1, 1 << 40 >> 20)
+
+    feeds: list[Tensor] = _feeds(3, 0)
+    feeds[0].name = "other"
+    _expect_error(session, feeds, "missing input bias")
+    feeds = _feeds(3, 0)
+    feeds[1].ints.append(1)
+    _expect_error(session, feeds, "shape needs")
+    feeds = _feeds(3, 0)
+    feeds[2].shape[0] = -1
+    _expect_error(session, feeds, "negative dimension")
+    # an error from ONNX Runtime itself, after the first tensor was made: wrong element type
+    feeds = _feeds(3, 0)
+    feeds[1] = float_tensor("k", [3], [1.0, 2.0, 3.0])
+    _expect_error(session, feeds, "data type")
+    _expect_error(session, [], "takes 3 inputs")
+    _check_run(session, 4, 1)
+    session.close()
+    session.close()
+    _expect_error(session, _feeds(3, 0), "closed")
+
+    _open_error(dll, sys.argv[2] + "/absent.onnx", "absent.onnx")
+    _open_error(sys.argv[2] + "/absent.dll", path, "cannot load")
+
+    warm: int = 0
+    for i in range(500):
+        again: Session = Session(dll, path, 1)
+        _check_run(again, 16, i)
+        again.close()
+        _open_error(dll, sys.argv[2] + "/absent.onnx", "absent.onnx")
+        if i == 50:
+            warm = _private_bytes()
+    grown: int = _private_bytes() - warm
+    print("private bytes growth over 449 open/close cycles", grown)
+    _require(grown < 8 * 1024 * 1024, "memory grows across sessions")
+    print("ok")
+
+
+main()

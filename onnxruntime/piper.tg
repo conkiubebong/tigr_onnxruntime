@@ -1,0 +1,67 @@
+# Piper (VITS) voice inference: phoneme ids in, float32 samples out. Text to phonemes is not here.
+from onnxruntime import Session, Tensor, OrtError, float_tensor, int64_tensor
+from onnxruntime.windows.files import read_text
+
+
+def _number(text: str, key: str, fallback: float) -> float:
+    """The number after "key": in the voice config (the keys used are unique in it)."""
+    at: int = text.find("\"" + key + "\"")
+    if at < 0:
+        return fallback
+    i: int = at + len(key) + 2
+    digits: str = ""
+    while i < len(text):
+        c: str = text[i]
+        if c in "0123456789.-+eE":
+            digits += c
+        elif digits != "" or not (c in " :\t\r\n"):
+            break
+        i += 1
+    if digits == "":
+        return fallback
+    return float(digits)
+
+
+class PiperVoice:
+    """One single-speaker voice, loaded once. Call close() when done."""
+
+    session: Session
+    sample_rate: int
+    noise_scale: float
+    length_scale: float
+    noise_w: float
+
+    def __init__(self, dll_path: str, model_path: str, config_path: str = "", threads: int = 0) -> None:
+        """`config_path` defaults to model_path + ".json". Raises OrtError."""
+        path: str = config_path + ""
+        if path == "":
+            path = model_path + ".json"
+        text: str = read_text(path)
+        if text == "":
+            raise OrtError("cannot read " + path)
+        self.sample_rate = int(_number(text, "sample_rate", 0.0))
+        if self.sample_rate <= 0:
+            raise OrtError("no sample_rate in " + path)
+        # the values the voice was published with
+        self.noise_scale = _number(text, "noise_scale", 0.667)
+        self.length_scale = _number(text, "length_scale", 1.0)
+        self.noise_w = _number(text, "noise_w", 0.8)
+        self.session = Session(dll_path, model_path, threads)
+
+    def synthesize(self, ids: list[int], noise_scale: float, length_scale: float, noise_w: float) -> list[float]:
+        """The raw model audio for one sentence of phoneme ids, mono at `sample_rate`. The values
+        are float32 and are not normalized. noise_scale = noise_w = 0 gives a repeatable result."""
+        if len(ids) == 0:
+            raise OrtError("no phoneme ids")
+        feeds: list[Tensor] = []
+        feeds.append(int64_tensor("input", [1, len(ids)], ids))
+        feeds.append(int64_tensor("input_lengths", [1], [len(ids)]))
+        feeds.append(float_tensor("scales", [3], [noise_scale, length_scale, noise_w]))
+        outputs: list[Tensor] = self.session.run(feeds)
+        samples: list[float] = []
+        for v in outputs[0].floats:
+            samples.append(v)
+        return samples
+
+    def close(self) -> None:
+        self.session.close()

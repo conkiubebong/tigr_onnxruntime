@@ -1,0 +1,85 @@
+# Call shapes and table positions of the ONNX Runtime C API (OrtApi version 17).
+# Positions are stable across releases: the table only grows.
+
+GET_ERROR_MESSAGE: int = 2
+CREATE_ENV: int = 3
+CREATE_SESSION: int = 7
+RUN: int = 9
+CREATE_SESSION_OPTIONS: int = 10
+SET_OPTIMIZATION: int = 23
+SET_INTRA: int = 24
+SET_INTER: int = 25
+INPUT_COUNT: int = 30
+OUTPUT_COUNT: int = 31
+INPUT_TYPE_INFO: int = 33
+INPUT_NAME: int = 36
+OUTPUT_NAME: int = 37
+CREATE_TENSOR: int = 49
+TENSOR_DATA: int = 51
+CAST_TYPE_INFO: int = 55
+ELEMENT_TYPE: int = 60
+DIMS_COUNT: int = 61
+DIMS: int = 62
+TYPE_AND_SHAPE: int = 65
+CPU_MEMORY: int = 69
+ALLOCATOR_FREE: int = 76
+DEFAULT_ALLOCATOR: int = 78
+RELEASE_ENV: int = 92
+RELEASE_STATUS: int = 93
+RELEASE_MEMORY: int = 94
+RELEASE_SESSION: int = 95
+RELEASE_VALUE: int = 96
+RELEASE_TYPE_INFO: int = 98
+RELEASE_SHAPE_INFO: int = 99
+RELEASE_OPTIONS: int = 100
+API_VERSION: int = 17
+
+
+@extern("C", indirect=True)
+def call_p(code: int, a: int) -> int:
+    pass
+
+
+@extern("C", indirect=True)
+def call_pp(code: int, a: int, b: int) -> int:
+    pass
+
+
+@extern("C", indirect=True)
+def call_ppp(code: int, a: int, b: int, c: int) -> int:
+    pass
+
+
+@extern("C", indirect=True)
+def call_pppp(code: int, a: int, b: int, c: int, d: int) -> int:
+    pass
+
+
+@extern("C", indirect=True)
+def call_p_i(code: int, a: int, value: i32) -> int:
+    pass
+
+
+@extern("C", indirect=True)
+def call_create_env(code: int, level: i32, name: list[u8], out: int) -> int:
+    pass
+
+
+@extern("C", indirect=True)
+def call_create_session(code: int, env: int, path: list[u16], options: int, out: int) -> int:
+    pass
+
+
+@extern("C", indirect=True)
+def call_cpu_memory(code: int, allocator: i32, kind: i32, out: int) -> int:
+    pass
+
+
+@extern("C", indirect=True)
+def call_create_tensor(code: int, info: int, data: int, bytes: int, shape: int, dims: int, type: i32, out: int) -> int:
+    pass
+
+
+@extern("C", indirect=True)
+def call_run(code: int, session: int, options: int, in_names: int, inputs: int, n_in: int, out_names: int, n_out: int, outputs: int) -> int:
+    pass

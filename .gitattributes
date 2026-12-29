@@ -1,0 +1,4 @@
+*.tg text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+tests/data/* binary

@@ -1,0 +1,38 @@
+# tigr_onnxruntime
+
+ONNX Runtime for Tigr over FFI, on the CPU, plus inference for a Piper voice. Windows x64.
+
+- Several inputs and outputs, `float32` and `int64` tensors, dynamic shapes.
+- The path of `onnxruntime.dll` is given by the caller. Nothing is taken from `System32`.
+- Inputs and outputs are copied to and from Tigr lists; `close()` releases the ONNX Runtime objects.
+
+The repository contains no DLL and no model: get `onnxruntime.dll` and a voice yourself.
+
+## Install
+
+```
+daomai install tigr_onnxruntime
+```
+
+Tested with DaoMai 0.2.63.
+
+## Quick start
+
+```python
+from onnxruntime.piper import PiperVoice
+
+voice: PiperVoice = PiperVoice("C:/ort/bin/onnxruntime.dll", "C:/voices/vi_VN-vais1000-medium.onnx")
+ids: list[int] = [1, 0, 2]     # phoneme ids from your text-to-phoneme step
+samples: list[float] = voice.synthesize(ids, voice.noise_scale, voice.length_scale, voice.noise_w)
+print(voice.sample_rate, len(samples))
+voice.close()
+```
+
+See [the API documentation](onnxruntime/docs/README.md), and `tests/README.md` in the repository for
+the tests.
+
+## Licence
+
+MIT OR Apache-2.0, at your option: `onnxruntime/LICENSE-MIT` and `onnxruntime/LICENSE-APACHE`.
+ONNX Runtime, Piper voices and their data sets have their own licences; see
+`onnxruntime/LICENSE-UPSTREAM`.

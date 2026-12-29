@@ -1,0 +1,106 @@
+# Piper against the Python reference (see tests/README.md), then many runs watching memory.
+#   daomai run --path <repo> tests/test_piper.tg <onnxruntime.dll> <voice.onnx> <reference dir> <runs> <tolerance>
+import sys
+
+from onnxruntime.piper import PiperVoice
+from onnxruntime.windows.files import read_text
+
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcess() -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def K32GetProcessMemoryInfo(process: int, counters: list[u8], size: u32) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetTickCount64() -> int:
+    pass
+
+
+def _memory_mb(offset: int) -> int:
+    """PROCESS_MEMORY_COUNTERS: 16 working set, 56 private bytes."""
+    counters: list[u8] = bytearray(72)
+    K32GetProcessMemoryInfo(GetCurrentProcess(), counters, u32(72))
+    return counters.read_u64_le(offset) // (1024 * 1024)
+
+
+def _lines(path: str) -> list[str]:
+    text: str = read_text(path)
+    words: list[str] = []
+    for word in text.replace("\r", " ").replace("\n", " ").split(" "):
+        if word != "":
+            words.append(word + "")
+    return words
+
+
+def main() -> None:
+    dll: str = sys.argv[1]
+    model: str = sys.argv[2]
+    reference: str = sys.argv[3]
+    runs: int = int(sys.argv[4])
+    tolerance: float = float(sys.argv[5])
+    ids: list[int] = []
+    for word in _lines(reference + "/ids.txt"):
+        ids.append(int(word))
+    expected: list[float] = []
+    for word in _lines(reference + "/samples.txt"):
+        expected.append(float(word))
+
+    start: int = GetTickCount64()
+    voice: PiperVoice = PiperVoice(dll, model)
+    print("load ms", GetTickCount64() - start, "sample rate", voice.sample_rate)
+    print("config scales", voice.noise_scale, voice.length_scale, voice.noise_w)
+
+    samples: list[float] = voice.synthesize(ids, 0.0, 1.0, 0.0)
+    print("ids", len(ids), "samples", len(samples), "expected", len(expected))
+    if len(samples) != len(expected):
+        print("FAIL: length")
+        sys.exit(1)
+    worst: float = 0.0
+    total: float = 0.0
+    peak: float = 0.0
+    for i in range(len(samples)):
+        d: float = abs(samples[i] - expected[i])
+        total += d
+        worst = max(worst, d)
+        peak = max(peak, abs(expected[i]))
+    print("max difference", worst, "mean", total / float(len(samples)), "reference peak", peak)
+    if worst > tolerance:
+        print("FAIL: difference above", tolerance)
+        sys.exit(1)
+
+    # the voice's own scales: random noise, so only the length is plausible
+    noisy: list[float] = voice.synthesize(ids, voice.noise_scale, voice.length_scale, voice.noise_w)
+    if len(noisy) < len(expected) // 2:
+        print("FAIL: noisy run too short")
+        sys.exit(1)
+
+    start = GetTickCount64()
+    for i in range(1, runs + 1):
+        # the same sentence every time, repeatable scales
+        again: list[float] = voice.synthesize(ids, 0.0, 1.0, 0.0)
+        if len(again) != len(expected) or again[len(again) // 2] != samples[len(samples) // 2]:
+            print("FAIL: run", i, "differs")
+            sys.exit(1)
+        if i % 50 == 0 or i == 10:
+            print("run", i, "working set MB", _memory_mb(16), "private MB", _memory_mb(56))
+    if runs > 0:
+        print("average ms", (GetTickCount64() - start) // runs)
+        # varying lengths: 40 distinct ones in turn. ONNX Runtime keeps a memory plan for each new
+        # input shape, so memory may grow during the first 40 runs and must then stay level
+        for i in range(1, runs + 1):
+            part: list[int] = []
+            for j in range(10 + (i * 37) % 40 * ((len(ids) - 10) // 39)):
+                part.append(ids[j])
+            voice.synthesize(part, 0.0, 1.0, 0.0)
+            if i % 40 == 0:
+                print("varied run", i, "working set MB", _memory_mb(16), "private MB", _memory_mb(56))
+    voice.close()
+    print("ok")
+
+
+main()
