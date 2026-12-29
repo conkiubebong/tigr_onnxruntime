@@ -16,7 +16,7 @@
   "versions": {
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr_onnxruntime/releases/download/v0.1.0/tigr_onnxruntime-v0.1.0.zip",
-      "sha256": "SHA_PLACEHOLDER",
+      "sha256": "0764ef820e046648b77ed9e56edbade8cdfe3afab050bfa245260794e7bc6517",
       "date": "2026-12-29",
       "dependencies": {}
     }
