@@ -1,33 +1,27 @@
-# ONNX Runtime over FFI: several inputs and outputs, float32 and int64 tensors, dynamic shapes.
-# Tensors are copied in and out of Tigr lists, so no ONNX Runtime memory is visible to the caller.
+# ONNX Runtime over FFI: sessions, tensors of the fixed-size element types, execution providers.
+# Two ways to pass data: Buffer (native memory, no copies, reusable) and Tensor (Tigr lists).
 import mem
 
 from onnxruntime.windows.loader import load_api
-from onnxruntime._api import API_VERSION, GET_ERROR_MESSAGE, CREATE_ENV, CREATE_SESSION, RUN
-from onnxruntime._api import CREATE_SESSION_OPTIONS, SET_OPTIMIZATION, SET_INTRA, SET_INTER
-from onnxruntime._api import INPUT_COUNT, OUTPUT_COUNT, INPUT_NAME, OUTPUT_NAME, CREATE_TENSOR
-from onnxruntime._api import TENSOR_DATA, ELEMENT_TYPE, DIMS_COUNT, DIMS, TYPE_AND_SHAPE, CPU_MEMORY
-from onnxruntime._api import ALLOCATOR_FREE, DEFAULT_ALLOCATOR, RELEASE_ENV, RELEASE_STATUS
-from onnxruntime._api import RELEASE_MEMORY, RELEASE_SESSION, RELEASE_VALUE, RELEASE_SHAPE_INFO
-from onnxruntime._api import RELEASE_OPTIONS
-from onnxruntime._api import call_p, call_pp, call_ppp, call_pppp, call_p_i, call_create_env
-from onnxruntime._api import call_create_session, call_cpu_memory, call_create_tensor, call_run
-
-FLOAT32: int = 1
-INT64: int = 7
-
-
-class OrtError(Exception):
-    message: str
-
-    def __init__(self, message: str) -> None:
-        super().__init__(message + "")
-        self.message = message + ""
+from onnxruntime._api import API_VERSION, CREATE_ENV, CREATE_SESSION, RUN
+from onnxruntime._api import INPUT_COUNT, OUTPUT_COUNT, INPUT_NAME, OUTPUT_NAME, INPUT_TYPE_INFO, OUTPUT_TYPE_INFO
+from onnxruntime._api import CAST_TYPE_INFO, ONNX_TYPE, ELEMENT_TYPE, DIMS_COUNT, DIMS, SYMBOLIC_DIMS
+from onnxruntime._api import TENSOR_DATA, TYPE_AND_SHAPE, CPU_MEMORY
+from onnxruntime._api import ALLOCATOR_FREE, DEFAULT_ALLOCATOR, RELEASE_ENV, RELEASE_TYPE_INFO
+from onnxruntime._api import RELEASE_MEMORY, RELEASE_SESSION, RELEASE_VALUE, RELEASE_SHAPE_INFO, RELEASE_OPTIONS
+from onnxruntime._api import call_p, call_pp, call_ppp, call_pppp, call_create_env
+from onnxruntime._api import call_create_session, call_cpu_memory, call_run
+from onnxruntime._native import OrtError, c_string, c_alloc, slot, check
+from onnxruntime._setup import make_options, list_providers
+from onnxruntime.buffer import Buffer, dtype_size, dtype_name, is_float_type
+from onnxruntime.buffer import FLOAT32, UINT8, INT8, UINT16, INT16, INT32, INT64, BOOL
+from onnxruntime.buffer import FLOAT16, FLOAT64, UINT32, UINT64, BFLOAT16
+from onnxruntime.options import SessionOptions, Provider, OPTIMIZE_NONE, OPTIMIZE_BASIC, OPTIMIZE_EXTENDED, OPTIMIZE_ALL
 
 
 class Tensor:
-    """A named tensor. `dtype` is FLOAT32 (data in `floats`) or INT64 (data in `ints`),
-    in row-major order."""
+    """A named tensor in Tigr lists, row-major. Floating-point types keep their data in `floats`,
+    integer and bool types in `ints`."""
 
     name: str
     dtype: int
@@ -68,20 +62,49 @@ def int64_tensor(name: str, shape: list[int], data: list[int]) -> Tensor:
     return t
 
 
-def _c_string(p: int) -> str:
-    out: list[u8] = []
-    i: int = 0
-    while p != 0 and i < 4096:
-        b: int = mem.read_u8(p + i)
-        if b == 0:
-            break
-        out.append(u8(b))
-        i += 1
-    return out.decode_utf8()
+class IOInfo:
+    """What the model declares for one input or output."""
+
+    name: str
+    dtype: int                  # 0 when it is not a tensor
+    shape: list[int]            # -1 for a dimension without a fixed size
+    dim_names: list[str]        # "" for a fixed or unnamed dimension
+
+    def __init__(self, name: str) -> None:
+        self.name = name + ""
+        self.dtype = 0
+        self.shape = []
+        self.dim_names = []
+
+
+def _read_shape(api: int, info: int, shape: list[int]) -> None:
+    cell: int = mem.alloc(8)
+    dims: int = 0
+    try:
+        check(api, call_pp(slot(api, DIMS_COUNT), info, cell))
+        rank: int = mem.read_u64(cell)
+        dims = mem.alloc(rank * 8 + 8)
+        check(api, call_ppp(slot(api, DIMS), info, dims, rank))
+        for i in range(rank):
+            shape.append(mem.read_i64(dims + i * 8))
+    finally:
+        mem.free(dims)
+        mem.free(cell)
+
+
+def _element_type(api: int, info: int) -> int:
+    cell: int = mem.alloc(8)
+    try:
+        mem.write_u64(cell, 0)
+        check(api, call_pp(slot(api, ELEMENT_TYPE), info, cell))
+        # ONNXTensorElementDataType is a 32-bit enum
+        return mem.read_u32(cell)
+    finally:
+        mem.free(cell)
 
 
 class Session:
-    """One loaded model on the CPU. Call close() when done. Not for use from several threads."""
+    """One loaded model. Call close() when done. Not for use from several threads."""
 
     api: int
     env: int
@@ -90,12 +113,16 @@ class Session:
     allocator: int
     input_names: list[str]
     output_names: list[str]
+    inputs: list[IOInfo]
+    outputs: list[IOInfo]
+    providers: list[str]        # the ones appended, "CPU" last
     _in_names: int
     _out_names: int
 
-    def __init__(self, dll_path: str, model_path: str, threads: int = 0) -> None:
-        """Loads ONNX Runtime from the absolute path `dll_path`, then the model. `threads` 0 lets
-        ONNX Runtime choose. Raises OrtError; nothing stays allocated after a failure."""
+    def __init__(self, dll_path: str, model_path: str, threads: int = 0,
+                 options: SessionOptions | None = None) -> None:
+        """Loads ONNX Runtime from the absolute path `dll_path`, then the model. `threads` > 0
+        overrides options.intra_threads. Raises OrtError; nothing stays allocated after a failure."""
         self.api = 0
         self.env = 0
         self.handle = 0
@@ -103,189 +130,219 @@ class Session:
         self.allocator = 0
         self.input_names = []
         self.output_names = []
+        self.inputs = []
+        self.outputs = []
+        self.providers = []
         self._in_names = 0
         self._out_names = 0
-        api: int = load_api(dll_path, API_VERSION)
-        if api == -1:
-            raise OrtError("cannot load " + dll_path)
-        if api == -2:
-            raise OrtError(dll_path + " is not ONNX Runtime")
-        if api == -3:
-            raise OrtError("ONNX Runtime is too old: " + dll_path)
-        self.api = api
+        self.api = _load(dll_path)
         opened: bool = False
         try:
-            self._open(model_path, threads)
+            if options is None:
+                self._open(model_path, SessionOptions(), threads)
+            else:
+                self._open(model_path, options, threads)
             opened = True
         finally:
             if not opened:
                 self.close()
 
-    def _fn(self, slot: int) -> int:
-        return mem.read_u64(self.api + slot * 8)
-
-    def _check(self, status: int) -> None:
-        if status == 0:
-            return
-        text: str = _c_string(call_p(self._fn(GET_ERROR_MESSAGE), status))
-        call_p(self._fn(RELEASE_STATUS), status)
-        raise OrtError(text)
-
-    def _open(self, model_path: str, threads: int) -> None:
+    def _open(self, model_path: str, settings: SessionOptions, threads: int) -> None:
+        api: int = self.api
         cell: int = mem.alloc(8)
         options: int = 0
         try:
             # log severity 3: errors only
-            self._check(call_create_env(self._fn(CREATE_ENV), i32(3), "tigr".encode_utf8z(), cell))
+            check(api, call_create_env(slot(api, CREATE_ENV), i32(settings.log_severity), "tigr".encode_utf8z(), cell))
             self.env = mem.read_u64(cell)
-            self._check(call_p(self._fn(CREATE_SESSION_OPTIONS), cell))
-            options = mem.read_u64(cell)
-            if threads > 0:
-                self._check(call_p_i(self._fn(SET_INTRA), options, i32(threads)))
-            self._check(call_p_i(self._fn(SET_INTER), options, i32(1)))
-            self._check(call_p_i(self._fn(SET_OPTIMIZATION), options, i32(99)))
-            self._check(call_create_session(self._fn(CREATE_SESSION), self.env, model_path.encode_utf16z(), options, cell))
+            options = make_options(api, settings, threads, self.providers)
+            check(api, call_create_session(slot(api, CREATE_SESSION), self.env, model_path.encode_utf16z(), options, cell))
             self.handle = mem.read_u64(cell)
-            self._check(call_cpu_memory(self._fn(CPU_MEMORY), i32(1), i32(0), cell))
+            check(api, call_cpu_memory(slot(api, CPU_MEMORY), i32(1), i32(0), cell))
             self.memory = mem.read_u64(cell)
-            self._check(call_p(self._fn(DEFAULT_ALLOCATOR), cell))
+            check(api, call_p(slot(api, DEFAULT_ALLOCATOR), cell))
             self.allocator = mem.read_u64(cell)
-            self._in_names = self._read_names(INPUT_COUNT, INPUT_NAME, self.input_names)
-            self._out_names = self._read_names(OUTPUT_COUNT, OUTPUT_NAME, self.output_names)
+            self._in_names = self._read_io(INPUT_COUNT, INPUT_NAME, INPUT_TYPE_INFO, self.input_names, self.inputs)
+            self._out_names = self._read_io(OUTPUT_COUNT, OUTPUT_NAME, OUTPUT_TYPE_INFO, self.output_names, self.outputs)
         finally:
             if options != 0:
-                call_p(self._fn(RELEASE_OPTIONS), options)
+                call_p(slot(api, RELEASE_OPTIONS), options)
             mem.free(cell)
 
-    def _read_names(self, count_slot: int, name_slot: int, names: list[str]) -> int:
-        """Fills `names` and returns a block of C string pointers for Run (ours until close)."""
+    def _read_io(self, count_slot: int, name_slot: int, type_slot: int, names: list[str], infos: list[IOInfo]) -> int:
+        """Fills `names` and `infos` and returns a block of C string pointers for Run."""
+        api: int = self.api
         cell: int = mem.alloc(8)
         try:
-            self._check(call_pp(self._fn(count_slot), self.handle, cell))
+            check(api, call_pp(slot(api, count_slot), self.handle, cell))
             count: int = mem.read_u64(cell)
             block: int = mem.alloc(count * 8 + 8)
             for i in range(count):
-                self._check(call_pppp(self._fn(name_slot), self.handle, i, self.allocator, cell))
+                check(api, call_pppp(slot(api, name_slot), self.handle, i, self.allocator, cell))
                 theirs: int = mem.read_u64(cell)
-                name: str = _c_string(theirs)
-                call_pp(self._fn(ALLOCATOR_FREE), self.allocator, theirs)
-                raw: list[u8] = name.encode_utf8z()
-                ours: int = mem.alloc(len(raw))
-                for k in range(len(raw)):
-                    mem.write_u8(ours + k, int(raw[k]))
-                mem.write_u64(block + i * 8, ours)
+                name: str = c_string(theirs)
+                call_pp(slot(api, ALLOCATOR_FREE), self.allocator, theirs)
+                mem.write_u64(block + i * 8, c_alloc(name))
                 names.append(name)
+                info: IOInfo = IOInfo(name)
+                check(api, call_ppp(slot(api, type_slot), self.handle, i, cell))
+                self._describe(mem.read_u64(cell), info)
+                infos.append(info)
             return block
         finally:
             mem.free(cell)
 
-    def run(self, feeds: list[Tensor]) -> list[Tensor]:
-        """Runs the model. `feeds` holds one tensor for each of `input_names`, in any order.
-        Returns every output in the order of `output_names`. Raises OrtError."""
-        n_in: int = len(self.input_names)
-        n_out: int = len(self.output_names)
-        if self.handle == 0:
-            raise OrtError("the session is closed")
-        if len(feeds) != n_in:
-            raise OrtError("the model takes " + str(n_in) + " inputs, got " + str(len(feeds)))
-        # values[0:n_in] are inputs, values[n_in:] outputs; buffers hold the input data
-        values: int = mem.alloc((n_in + n_out) * 8 + 8)
-        buffers: int = mem.alloc(n_in * 8 + 8)
-        try:
-            for i in range(n_in):
-                found: int = -1
-                for j in range(len(feeds)):
-                    if feeds[j].name == self.input_names[i]:
-                        found = j
-                if found < 0:
-                    raise OrtError("missing input " + self.input_names[i])
-                self._make_value(feeds[found], values + i * 8, buffers + i * 8)
-            out_values: int = values + n_in * 8
-            self._check(call_run(self._fn(RUN), self.handle, 0, self._in_names, values, n_in, self._out_names, n_out, out_values))
-            result: list[Tensor] = []
-            for i in range(n_out):
-                result.append(self._read_value(self.output_names[i], mem.read_u64(out_values + i * 8)))
-            return result
-        finally:
-            for i in range(n_in + n_out):
-                value: int = mem.read_u64(values + i * 8)
-                if value != 0:
-                    call_p(self._fn(RELEASE_VALUE), value)
-            for i in range(n_in):
-                mem.free(mem.read_u64(buffers + i * 8))
-            mem.free(values)
-            mem.free(buffers)
-
-    def _make_value(self, t: Tensor, out_value: int, out_buffer: int) -> None:
-        for d in t.shape:
-            if d < 0:
-                raise OrtError("negative dimension in input " + t.name)
-        count: int = t.size()
-        width: int = 4
-        have: int = len(t.floats)
-        if t.dtype == INT64:
-            width = 8
-            have = len(t.ints)
-        elif t.dtype != FLOAT32:
-            raise OrtError("unsupported element type of input " + t.name)
-        if have != count:
-            raise OrtError("input " + t.name + " has " + str(have) + " values, its shape needs " + str(count))
-        # one block: the shape, then the data
-        rank: int = len(t.shape)
-        block: int = mem.alloc(rank * 8 + count * width + 8)
-        mem.write_u64(out_buffer, block)
-        for i in range(rank):
-            mem.write_i64(block + i * 8, t.shape[i])
-        data: int = block + rank * 8
-        if t.dtype == INT64:
-            for i in range(count):
-                mem.write_i64(data + i * 8, t.ints[i])
-        else:
-            for i in range(count):
-                mem.write_f32(data + i * 4, t.floats[i])
-        self._check(call_create_tensor(self._fn(CREATE_TENSOR), self.memory, data, count * width, block, rank, i32(t.dtype), out_value))
-
-    def _read_value(self, name: str, value: int) -> Tensor:
+    def _describe(self, type_info: int, out: IOInfo) -> None:
+        api: int = self.api
         cell: int = mem.alloc(8)
-        info: int = 0
-        dims: int = 0
         try:
-            self._check(call_pp(self._fn(TYPE_AND_SHAPE), value, cell))
-            info = mem.read_u64(cell)
             mem.write_u64(cell, 0)
-            self._check(call_pp(self._fn(ELEMENT_TYPE), info, cell))
-            # ONNXTensorElementDataType is a 32-bit enum
-            dtype: int = mem.read_u32(cell)
-            if dtype != FLOAT32 and dtype != INT64:
-                raise OrtError("unsupported element type " + str(dtype) + " of output " + name)
-            self._check(call_pp(self._fn(DIMS_COUNT), info, cell))
-            rank: int = mem.read_u64(cell)
-            dims = mem.alloc(rank * 8 + 8)
-            self._check(call_ppp(self._fn(DIMS), info, dims, rank))
-            t: Tensor = Tensor(name, dtype)
-            for i in range(rank):
-                t.shape.append(mem.read_i64(dims + i * 8))
-            count: int = t.size()
-            self._check(call_pp(self._fn(TENSOR_DATA), value, cell))
-            data: int = mem.read_u64(cell)
-            if dtype == INT64:
-                t.ints.resize(count)
-                for i in range(count):
-                    t.ints[i] = mem.read_i64(data + i * 8)
-            else:
-                t.floats.resize(count)
-                for i in range(count):
-                    t.floats[i] = mem.read_f32(data + i * 4)
-            return t
+            check(api, call_pp(slot(api, ONNX_TYPE), type_info, cell))
+            if mem.read_u32(cell) != 1:  # ONNX_TYPE_TENSOR
+                return
+            check(api, call_pp(slot(api, CAST_TYPE_INFO), type_info, cell))
+            tensor: int = mem.read_u64(cell)  # owned by type_info
+            out.dtype = _element_type(api, tensor)
+            _read_shape(api, tensor, out.shape)
+            rank: int = len(out.shape)
+            pointers: int = mem.alloc(rank * 8 + 8)
+            mem.fill(pointers, 0, rank * 8 + 8)
+            try:
+                check(api, call_ppp(slot(api, SYMBOLIC_DIMS), tensor, pointers, rank))
+                for i in range(rank):
+                    out.dim_names.append(c_string(mem.read_u64(pointers + i * 8)))
+            finally:
+                mem.free(pointers)
         finally:
-            if info != 0:
-                call_p(self._fn(RELEASE_SHAPE_INFO), info)
-            mem.free(dims)
+            call_p(slot(api, RELEASE_TYPE_INFO), type_info)
             mem.free(cell)
 
+    def _check_feeds(self, count: int) -> None:
+        if self.handle == 0:
+            raise OrtError("the session is closed")
+        if count != len(self.input_names):
+            raise OrtError("the model takes " + str(len(self.input_names)) + " inputs, got " + str(count))
+
+    def _values(self, items: list[Buffer], names: list[str], kind: str, at: int) -> None:
+        """Writes the OrtValue of each named buffer at `at`, in model order."""
+        for i in range(len(names)):
+            found: int = -1
+            for j in range(len(items)):
+                if items[j].name == names[i]:
+                    found = j
+            if found < 0:
+                raise OrtError("missing " + kind + " " + names[i])
+            mem.write_u64(at + i * 8, items[found]._ort_value(self.api, self.memory))
+
+    def _call(self, values: int) -> None:
+        n_in: int = len(self.input_names)
+        check(self.api, call_run(slot(self.api, RUN), self.handle, 0, self._in_names, values, n_in,
+                                 self._out_names, len(self.output_names), values + n_in * 8))
+
+    def run_buffers(self, feeds: list[Buffer]) -> list[Buffer]:
+        """Runs the model. `feeds` holds one buffer for each of `input_names`, in any order; their
+        memory is read in place. Returns every output in the order of `output_names`, in memory that
+        ONNX Runtime allocated: close() each one. Raises OrtError."""
+        self._check_feeds(len(feeds))
+        n_in: int = len(self.input_names)
+        n_out: int = len(self.output_names)
+        values: int = mem.alloc((n_in + n_out) * 8 + 8)
+        mem.fill(values, 0, (n_in + n_out) * 8 + 8)
+        result: list[Buffer] = []
+        done: bool = False
+        try:
+            self._values(feeds, self.input_names, "input", values)
+            self._call(values)
+            for i in range(n_out):
+                at: int = values + (n_in + i) * 8
+                result.append(self._wrap(self.output_names[i], mem.read_u64(at)))
+                mem.write_u64(at, 0)  # the buffer owns it now
+            done = True
+            return result
+        finally:
+            if not done:
+                for i in range(n_out):
+                    value: int = mem.read_u64(values + (n_in + i) * 8)
+                    if value != 0:
+                        call_p(slot(self.api, RELEASE_VALUE), value)
+                for b in result:
+                    b.close()
+            mem.free(values)
+
+    def run_into(self, feeds: list[Buffer], outputs: list[Buffer]) -> None:
+        """Like run_buffers, writing into buffers the caller made (matched by name, with the exact
+        output shape): nothing is allocated for the data, run after run."""
+        self._check_feeds(len(feeds))
+        n_in: int = len(self.input_names)
+        n_out: int = len(self.output_names)
+        if len(outputs) != n_out:
+            raise OrtError("the model has " + str(n_out) + " outputs, got " + str(len(outputs)))
+        values: int = mem.alloc((n_in + n_out) * 8 + 8)
+        cell: int = mem.alloc(8)
+        try:
+            self._values(feeds, self.input_names, "input", values)
+            self._values(outputs, self.output_names, "output", values + n_in * 8)
+            self._call(values)
+            for b in outputs:
+                check(self.api, call_pp(slot(self.api, TENSOR_DATA), b._ort_value(self.api, self.memory), cell))
+                if mem.read_u64(cell) != b.data:
+                    raise OrtError("ONNX Runtime did not write into the buffer of " + b.name)
+        finally:
+            mem.free(cell)
+            mem.free(values)
+
+    def _wrap(self, name: str, value: int) -> Buffer:
+        api: int = self.api
+        cell: int = mem.alloc(8)
+        info: int = 0
+        try:
+            check(api, call_pp(slot(api, TYPE_AND_SHAPE), value, cell))
+            info = mem.read_u64(cell)
+            dtype: int = _element_type(api, info)
+            if dtype_size(dtype) == 0:
+                raise OrtError("unsupported element type " + dtype_name(dtype) + " of output " + name)
+            shape: list[int] = []
+            _read_shape(api, info, shape)
+            check(api, call_pp(slot(api, TENSOR_DATA), value, cell))
+            data: int = mem.read_u64(cell)
+            out: Buffer = Buffer(name, dtype, [])
+            for d in shape:
+                out.shape.append(d)
+                out.count *= d
+            out.nbytes = out.count * dtype_size(dtype)
+            out._adopt(value, data, slot(api, RELEASE_VALUE))
+            return out
+        finally:
+            if info != 0:
+                call_p(slot(api, RELEASE_SHAPE_INFO), info)
+            mem.free(cell)
+
+    def run(self, feeds: list[Tensor]) -> list[Tensor]:
+        """run_buffers with the data in Tigr lists (copied in and out)."""
+        result: list[Tensor] = []
+        self._run_lists(feeds, result)
+        return result
+
+    def _run_lists(self, feeds: list[Tensor], result: list[Tensor]) -> None:
+        self._check_feeds(len(feeds))
+        buffers: list[Buffer] = []
+        outputs: list[Buffer] = []
+        try:
+            for i in range(len(feeds)):
+                buffers.append(_to_buffer(feeds[i]))
+            outputs = self.run_buffers(buffers)
+            for b in outputs:
+                result.append(_to_tensor(b))
+        finally:
+            for b in buffers:
+                b.close()
+            for b in outputs:
+                b.close()
+
     def close(self) -> None:
-        """Releases everything the session holds. Safe to call twice."""
-        if self.api == 0:
+        """Releases everything the session holds. Safe to call twice. Buffers stay valid."""
+        api: int = self.api
+        if api == 0:
             return
         if self._in_names != 0:
             for i in range(len(self.input_names)):
@@ -296,14 +353,60 @@ class Session:
                 mem.free(mem.read_u64(self._out_names + i * 8))
             mem.free(self._out_names)
         if self.memory != 0:
-            call_p(self._fn(RELEASE_MEMORY), self.memory)
+            call_p(slot(api, RELEASE_MEMORY), self.memory)
         if self.handle != 0:
-            call_p(self._fn(RELEASE_SESSION), self.handle)
+            call_p(slot(api, RELEASE_SESSION), self.handle)
         if self.env != 0:
-            call_p(self._fn(RELEASE_ENV), self.env)
+            call_p(slot(api, RELEASE_ENV), self.env)
         self._in_names = 0
         self._out_names = 0
         self.memory = 0
         self.handle = 0
         self.env = 0
         self.api = 0
+
+
+def _to_buffer(t: Tensor) -> Buffer:
+    for d in t.shape:
+        if d < 0:
+            raise OrtError("negative dimension in input " + t.name)
+    if dtype_size(t.dtype) == 0:
+        raise OrtError("unsupported element type of input " + t.name)
+    have: int = len(t.ints)
+    if is_float_type(t.dtype):
+        have = len(t.floats)
+    if have != t.size():
+        raise OrtError("input " + t.name + " has " + str(have) + " values, its shape needs " + str(t.size()))
+    b: Buffer = Buffer(t.name, t.dtype, t.shape)
+    if is_float_type(t.dtype):
+        b.set_floats(t.floats)
+    else:
+        b.set_ints(t.ints)
+    return b
+
+
+def _to_tensor(b: Buffer) -> Tensor:
+    t: Tensor = Tensor(b.name, b.dtype)
+    for d in b.shape:
+        t.shape.append(d)
+    if is_float_type(b.dtype):
+        t.floats = b.get_floats()
+    else:
+        t.ints = b.get_ints()
+    return t
+
+
+def _load(dll_path: str) -> int:
+    api: int = load_api(dll_path, API_VERSION)
+    if api == -1:
+        raise OrtError("cannot load " + dll_path)
+    if api == -2:
+        raise OrtError(dll_path + " is not ONNX Runtime")
+    if api == -3:
+        raise OrtError("ONNX Runtime is too old: " + dll_path)
+    return api
+
+
+def available_providers(dll_path: str) -> list[str]:
+    """The execution providers built into this DLL, e.g. "CPUExecutionProvider"."""
+    return list_providers(_load(dll_path))

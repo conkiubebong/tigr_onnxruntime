@@ -1,0 +1,190 @@
+# Buffers, every element type through ONNX Runtime, run_into, model metadata, session options and
+# providers. Needs no downloaded model.
+#   daomai run --path <repo> tests/test_buffer.tg <absolute onnxruntime.dll> <work dir>
+import mem
+import sys
+
+from onnxruntime import Session, SessionOptions, Buffer, Tensor, OrtError, OPTIMIZE_NONE, available_providers
+from onnxruntime import FLOAT32, UINT8, INT8, UINT16, INT16, INT32, INT64, BOOL, FLOAT16, FLOAT64, UINT32, UINT64
+from onnxruntime import BFLOAT16, dtype_name, float_tensor
+from model_kit import put_int, put_bytes, put_text, value_info, node_of, require, write_file, private_bytes
+
+
+def _identity(dtype: int) -> list[u8]:
+    """y = x, both of the dynamic length n."""
+    graph: list[u8] = []
+    node_of(graph, "Identity", "x", "", "y", 0)
+    put_text(graph, 2, "g")
+    value_info(graph, 11, "x", dtype, True)
+    value_info(graph, 12, "y", dtype, True)
+    opset: list[u8] = []
+    put_int(opset, 2, 17)
+    model: list[u8] = []
+    put_int(model, 1, 8)
+    put_bytes(model, 7, graph)
+    put_bytes(model, 8, opset)
+    return model
+
+
+def _one(b: Buffer) -> list[Buffer]:
+    out: list[Buffer] = []
+    out.append(b)
+    return out
+
+
+def _same_bytes(a: Buffer, b: Buffer) -> bool:
+    if a.nbytes != b.nbytes:
+        return False
+    for i in range(a.nbytes):
+        if mem.read_u8(a.data + i) != mem.read_u8(b.data + i):
+            return False
+    return True
+
+
+def _floats(dll: str, path: str, dtype: int, values: list[float], expected: list[float]) -> None:
+    session: Session = Session(dll, path, 1)
+    x: Buffer = Buffer("x", dtype, [len(values)])
+    x.set_floats(values)
+    out: list[Buffer] = session.run_buffers(_one(x))
+    require(out[0].dtype == dtype and out[0].shape[0] == len(values), "shape of " + dtype_name(dtype))
+    require(_same_bytes(x, out[0]), "bytes of " + dtype_name(dtype))
+    got: list[float] = out[0].get_floats()
+    for i in range(len(expected)):
+        require(got[i] == expected[i], dtype_name(dtype) + " value " + str(i) + ": " + str(got[i]))
+    out[0].close()
+    x.close()
+    session.close()
+
+
+def _ints(dll: str, path: str, dtype: int, values: list[int]) -> None:
+    session: Session = Session(dll, path, 1)
+    require(session.inputs[0].name == "x" and session.inputs[0].dtype == dtype, "metadata " + dtype_name(dtype))
+    require(session.inputs[0].shape[0] == -1 and session.inputs[0].dim_names[0] == "n", "dynamic dimension")
+    x: Buffer = Buffer("x", dtype, [len(values)])
+    x.set_ints(values)
+    y: Buffer = Buffer("y", dtype, [len(values)])
+    session.run_into(_one(x), _one(y))
+    got: list[int] = y.get_ints()
+    for i in range(len(values)):
+        require(got[i] == values[i], dtype_name(dtype) + " value " + str(i) + ": " + str(got[i]))
+    y.close()
+    x.close()
+    session.close()
+
+
+def _fails(session: Session, x: Buffer, y: Buffer, part: str) -> None:
+    message: str = ""
+    try:
+        session.run_into(_one(x), _one(y))
+    except OrtError as e:
+        message = e.message + ""
+    require(message.find(part) >= 0, "expected '" + part + "', got '" + message + "'")
+
+
+def main() -> None:
+    require(len(sys.argv) == 3, "arguments: <onnxruntime.dll> <work dir>")
+    dll: str = sys.argv[1]
+    work: str = sys.argv[2]
+    kinds: list[int] = [FLOAT32, UINT8, INT8, UINT16, INT16, INT32, INT64, BOOL, FLOAT16, FLOAT64, UINT32, UINT64, BFLOAT16]
+    paths: dict[int, str] = {}
+    for k in kinds:
+        paths[k] = work + "/id_" + dtype_name(k) + ".onnx"
+        write_file(paths[k], _identity(k))
+
+    _floats(dll, paths[FLOAT32], FLOAT32, [0.0, -1.5, 3.25], [0.0, -1.5, 3.25])
+    _floats(dll, paths[FLOAT64], FLOAT64, [0.1, -1e300], [0.1, -1e300])
+    # half: exact values, rounding to even, the subnormal range and overflow
+    _floats(dll, paths[FLOAT16], FLOAT16,
+            [1.0, -2.0, 0.5, 65504.0, 1.00048828125, 1.00146484375, 0.000000059604644775390625, 70000.0, 2047.0],
+            [1.0, -2.0, 0.5, 65504.0, 1.0, 1.001953125, 0.000000059604644775390625, float("inf"), 2047.0])
+    _floats(dll, paths[BFLOAT16], BFLOAT16, [1.0, -3.5, 256.0], [1.0, -3.5, 256.0])
+    _ints(dll, paths[UINT8], UINT8, [0, 1, 255])
+    _ints(dll, paths[INT8], INT8, [-128, 0, 127])
+    _ints(dll, paths[UINT16], UINT16, [0, 65535])
+    _ints(dll, paths[INT16], INT16, [-32768, 32767])
+    _ints(dll, paths[INT32], INT32, [-2147483648, -1, 2147483647])
+    _ints(dll, paths[UINT32], UINT32, [0, 4294967295])
+    _ints(dll, paths[INT64], INT64, [-(1 << 62), 1 << 62])
+    _ints(dll, paths[UINT64], UINT64, [0, 1 << 62])
+    _ints(dll, paths[BOOL], BOOL, [0, 1, 1, 0])
+
+    # errors of run_into and of buffers
+    session: Session = Session(dll, paths[FLOAT32], 1)
+    x: Buffer = Buffer("x", FLOAT32, [4])
+    wrong: Buffer = Buffer("y", FLOAT32, [5])
+    y: Buffer = Buffer("y", FLOAT32, [4])
+    _fails(session, x, wrong, "")
+    _fails(session, x, Buffer("z", FLOAT32, [4]), "missing output y")
+    x.set_floats([1.0, 2.0], 2)
+    session.run_into(_one(x), _one(y))
+    require(y.get_floats(2)[1] == 2.0, "offset write")
+    message: str = ""
+    try:
+        x.set_floats([1.0], 4)
+    except OrtError as e:
+        message = e.message + ""
+    require(message.find("out of range") >= 0, "range check")
+    wrong.close()
+    wrong.close()
+    _fails(session, wrong, y, "missing input x")
+    session.close()
+    # a buffer outlives the session it was used with
+    require(y.get_floats()[3] == 2.0, "buffer after close")
+    x.close()
+    y.close()
+
+    # session options
+    o: SessionOptions = SessionOptions()
+    o.intra_threads = 1
+    o.optimization = OPTIMIZE_NONE
+    o.cpu_arena = False
+    o.memory_pattern = False
+    o.parallel = True
+    o.inter_threads = 2
+    o.optimized_model_path = work + "/optimized.onnx"
+    o.add_config("session.intra_op.allow_spinning", "0")
+    o.fix_dimension("n", 3)
+    o.add_cuda()
+    o.add_directml()
+    fixed: Session = Session(dll, paths[FLOAT32], 0, o)
+    require(fixed.inputs[0].shape[0] == 3, "fixed dimension")
+    feeds: list[Tensor] = []
+    feeds.append(float_tensor("x", [3], [1.0, 2.0, 3.0]))
+    require(fixed.run(feeds)[0].floats[2] == 3.0, "run with options")
+    require(fixed.providers[len(fixed.providers) - 1] == "CPU", "cpu is last")
+    names: list[str] = available_providers(dll)
+    require("CPUExecutionProvider" in names, "available providers")
+    print("providers in the DLL:", names, "appended:", fixed.providers)
+    fixed.close()
+
+    if "CUDAExecutionProvider" not in names:
+        must: SessionOptions = SessionOptions()
+        must.add_cuda(0, True)
+        message = ""
+        try:
+            Session(dll, paths[FLOAT32], 1, must).close()
+        except OrtError as e:
+            message = e.message + ""
+        require(message.find("provider CUDA") >= 0, "required provider: " + message)
+
+    warm: int = 0
+    for i in range(500):
+        again: Session = Session(dll, paths[FLOAT32], 1)
+        a: Buffer = Buffer("x", FLOAT32, [1000])
+        b: Buffer = Buffer("y", FLOAT32, [1000])
+        for r in range(4):
+            again.run_into(_one(a), _one(b))
+            made: list[Buffer] = again.run_buffers(_one(a))
+            made[0].close()
+        a.close()
+        b.close()
+        again.close()
+        if i == 50:
+            warm = private_bytes()
+    grown: int = private_bytes() - warm
+    print("private bytes growth over 449 cycles", grown)
+    require(grown < 8 * 1024 * 1024, "memory grows")
+    print("ok")
+
+
+main()

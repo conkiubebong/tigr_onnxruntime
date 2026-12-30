@@ -13,6 +13,9 @@ daomai run --path <repo> --mem-stats tests/test_piper.tg <onnxruntime.dll> <voic
 daomai run --path <repo> --path <tigr_win32> tests/test_link_win32.tg <any small UTF-8 file>
 ```
 
+`test_buffer.tg` (same arguments as `test_session.tg`) covers buffers, element types, options and
+providers. `bench_list.tg` and `bench_buffers.tg` time a one-input model (see their headers).
+
 `test_session.tg` needs only the DLL. `test_piper.tg` compares with the original Python `piper`
 package: `<reference dir>` holds `ids.txt` (phoneme ids separated by spaces) and `samples.txt` (one
 float per line), made once with

@@ -6,20 +6,28 @@ CREATE_ENV: int = 3
 CREATE_SESSION: int = 7
 RUN: int = 9
 CREATE_SESSION_OPTIONS: int = 10
+SET_OPTIMIZED_PATH: int = 11
+SET_EXECUTION_MODE: int = 13
+DISABLE_MEM_PATTERN: int = 17
+DISABLE_CPU_ARENA: int = 19
+SET_LOG_SEVERITY: int = 22
 SET_OPTIMIZATION: int = 23
 SET_INTRA: int = 24
 SET_INTER: int = 25
 INPUT_COUNT: int = 30
 OUTPUT_COUNT: int = 31
 INPUT_TYPE_INFO: int = 33
+OUTPUT_TYPE_INFO: int = 34
 INPUT_NAME: int = 36
 OUTPUT_NAME: int = 37
 CREATE_TENSOR: int = 49
 TENSOR_DATA: int = 51
 CAST_TYPE_INFO: int = 55
+ONNX_TYPE: int = 56
 ELEMENT_TYPE: int = 60
 DIMS_COUNT: int = 61
 DIMS: int = 62
+SYMBOLIC_DIMS: int = 63
 TYPE_AND_SHAPE: int = 65
 CPU_MEMORY: int = 69
 ALLOCATOR_FREE: int = 76
@@ -32,6 +40,16 @@ RELEASE_VALUE: int = 96
 RELEASE_TYPE_INFO: int = 98
 RELEASE_SHAPE_INFO: int = 99
 RELEASE_OPTIONS: int = 100
+FIX_DIMENSION: int = 124
+AVAILABLE_PROVIDERS: int = 125
+RELEASE_PROVIDERS: int = 126
+ADD_CONFIG: int = 130
+PROVIDER_API: int = 195
+APPEND_CUDA_V2: int = 204
+CREATE_CUDA_OPTIONS: int = 205
+UPDATE_CUDA_OPTIONS: int = 206
+RELEASE_CUDA_OPTIONS: int = 208
+APPEND_PROVIDER: int = 216
 API_VERSION: int = 17
 
 
@@ -56,6 +74,11 @@ def call_pppp(code: int, a: int, b: int, c: int, d: int) -> int:
 
 
 @extern("C", indirect=True)
+def call_ppppp(code: int, a: int, b: int, c: int, d: int, e: int) -> int:
+    pass
+
+
+@extern("C", indirect=True)
 def call_p_i(code: int, a: int, value: i32) -> int:
     pass
 
@@ -67,6 +90,16 @@ def call_create_env(code: int, level: i32, name: list[u8], out: int) -> int:
 
 @extern("C", indirect=True)
 def call_create_session(code: int, env: int, path: list[u16], options: int, out: int) -> int:
+    pass
+
+
+@extern("C", indirect=True)
+def call_p_path(code: int, a: int, path: list[u16]) -> int:
+    pass
+
+
+@extern("C", indirect=True)
+def call_provider_api(code: int, name: list[u8], version: u32, out: int) -> int:
     pass
 
 

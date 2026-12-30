@@ -2,12 +2,16 @@
 
 | File | Content |
 | --- | --- |
-| `onnxruntime/__init__.tg` | `Session`, `Tensor`, `OrtError` |
+| `onnxruntime/__init__.tg` | `Session`, `Tensor`, `IOInfo` |
+| `onnxruntime/buffer.tg` | `Buffer` and element types |
+| `onnxruntime/options.tg` | `SessionOptions` |
+| `onnxruntime/_setup.tg` | builds OrtSessionOptions, execution providers |
+| `onnxruntime/_native.tg` | `OrtError`, C strings, status check |
 | `onnxruntime/_api.tg` | OrtApi (version 17) table positions and call shapes |
 | `onnxruntime/piper.tg` | `PiperVoice` |
 | `onnxruntime/windows/loader.tg` | loads the DLL |
 | `onnxruntime/windows/files.tg` | reads the voice config |
-| `tests/` | session test (builds its own model), Piper comparison and memory test |
+| `tests/` | session and buffer tests (build their own models), Piper comparison, benchmarks |
 
 No Tigr module dependencies.
 

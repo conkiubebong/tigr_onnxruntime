@@ -2,9 +2,13 @@
 
 ONNX Runtime for Tigr over FFI, on the CPU, plus inference for a Piper voice. Windows x64.
 
-- Several inputs and outputs, `float32` and `int64` tensors, dynamic shapes.
+- Several inputs and outputs, every fixed-size element type, dynamic shapes, model metadata.
 - The path of `onnxruntime.dll` is given by the caller. Nothing is taken from `System32`.
-- Inputs and outputs are copied to and from Tigr lists; `close()` releases the ONNX Runtime objects.
+- `Buffer`: tensors in native memory, passed without copies and reusable (`run_into`).
+  `Tensor` (0.1.0) still works with Tigr lists.
+- Session options (threads, graph optimisation, CPU arena) and execution providers.
+
+The 0.1.0 release has only the `Tensor` API; the rest is not released yet.
 
 The repository contains no DLL and no model: get `onnxruntime.dll` and a voice yourself.
 
@@ -14,7 +18,7 @@ The repository contains no DLL and no model: get `onnxruntime.dll` and a voice y
 daomai install tigr_onnxruntime
 ```
 
-Tested with DaoMai 0.2.63.
+Tested with DaoMai 0.2.68 and ONNX Runtime 1.29.
 
 ## Quick start
 

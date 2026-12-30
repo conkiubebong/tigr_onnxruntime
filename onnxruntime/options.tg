@@ -1,0 +1,86 @@
+# How a session is built: threads, graph optimisation, memory arena and execution providers.
+
+# GraphOptimizationLevel
+OPTIMIZE_NONE: int = 0
+OPTIMIZE_BASIC: int = 1
+OPTIMIZE_EXTENDED: int = 2
+OPTIMIZE_ALL: int = 99
+
+
+class Provider:
+    """One requested execution provider; see SessionOptions.add_provider."""
+
+    name: str
+    device: int
+    required: bool
+    keys: list[str]
+    values: list[str]
+
+    def __init__(self, name: str, device: int, required: bool) -> None:
+        self.name = name + ""
+        self.device = device
+        self.required = required
+        self.keys = []
+        self.values = []
+
+
+class SessionOptions:
+    """Set the fields, then pass the object to Session. Providers are tried in the order added;
+    the CPU provider is always the last one."""
+
+    intra_threads: int          # 0: ONNX Runtime chooses
+    inter_threads: int
+    optimization: int           # OPTIMIZE_*
+    parallel: bool              # run independent graph branches on inter_threads
+    cpu_arena: bool             # False: memory goes back to the system after each run
+    memory_pattern: bool
+    log_severity: int           # 0 verbose ... 3 errors, 4 fatal
+    optimized_model_path: str   # "" or where to write the optimised graph
+    providers: list[Provider]
+    config_keys: list[str]
+    config_values: list[str]
+    dimension_names: list[str]
+    dimension_values: list[int]
+
+    def __init__(self) -> None:
+        self.intra_threads = 0
+        self.inter_threads = 1
+        self.optimization = OPTIMIZE_ALL
+        self.parallel = False
+        self.cpu_arena = True
+        self.memory_pattern = True
+        self.log_severity = 3
+        self.optimized_model_path = ""
+        self.providers = []
+        self.config_keys = []
+        self.config_values = []
+        self.dimension_names = []
+        self.dimension_values = []
+
+    def add_config(self, key: str, value: str) -> None:
+        """A session configuration entry, e.g. ("session.intra_op.allow_spinning", "0")."""
+        self.config_keys.append(key + "")
+        self.config_values.append(value + "")
+
+    def fix_dimension(self, name: str, value: int) -> None:
+        """Gives a symbolic dimension of the model a fixed value."""
+        self.dimension_names.append(name + "")
+        self.dimension_values.append(value)
+
+    def add_cuda(self, device: int = 0, required: bool = False) -> None:
+        """NVIDIA GPU, when the DLL was built with CUDA and its libraries load."""
+        self.providers.append(Provider("CUDA", device, required))
+
+    def add_directml(self, device: int = 0, required: bool = False) -> None:
+        """A DirectX 12 GPU, when the DLL is the DirectML build. Turns memory_pattern and parallel
+        execution off, as that provider requires."""
+        self.providers.append(Provider("DML", device, required))
+
+    def add_provider(self, name: str, keys: list[str], values: list[str], required: bool = False) -> None:
+        """Any provider ONNX Runtime appends by name, e.g. "XNNPACK" or "QNN", with its options."""
+        p: Provider = Provider(name, 0, required)
+        for k in keys:
+            p.keys.append(k + "")
+        for v in values:
+            p.values.append(v + "")
+        self.providers.append(p)

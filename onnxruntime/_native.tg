@@ -1,0 +1,46 @@
+# Shared pieces of the binding: the error type, C strings and status checks.
+import mem
+
+from onnxruntime._api import GET_ERROR_MESSAGE, RELEASE_STATUS, call_p
+
+
+class OrtError(Exception):
+    message: str
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message + "")
+        self.message = message + ""
+
+
+def c_string(p: int) -> str:
+    """The zero-terminated UTF-8 string at `p` (at most 64 KiB)."""
+    out: list[u8] = []
+    i: int = 0
+    while p != 0 and i < 65536:
+        b: int = mem.read_u8(p + i)
+        if b == 0:
+            break
+        out.append(u8(b))
+        i += 1
+    return out.decode_utf8()
+
+
+def c_alloc(text: str) -> int:
+    """A zero-terminated copy of `text`; free it with mem.free."""
+    raw: list[u8] = text.encode_utf8z()
+    block: int = mem.alloc(len(raw))
+    for i in range(len(raw)):
+        mem.write_u8(block + i, int(raw[i]))
+    return block
+
+
+def slot(api: int, index: int) -> int:
+    return mem.read_u64(api + index * 8)
+
+
+def check(api: int, status: int) -> None:
+    if status == 0:
+        return
+    text: str = c_string(call_p(slot(api, GET_ERROR_MESSAGE), status))
+    call_p(slot(api, RELEASE_STATUS), status)
+    raise OrtError(text)

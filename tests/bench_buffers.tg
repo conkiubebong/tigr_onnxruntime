@@ -1,0 +1,73 @@
+# Time and memory of a run: Tigr lists (run, the 0.1.0 API) against native buffers (run_into).
+#   daomai run --path <repo> tests/bench_buffers.tg <onnxruntime.dll> <model.onnx> <mode> <runs> <threads> d1,d2,..
+# <mode>: list (Session.run), buffers (Session.run_into) or noarena (run_into, CPU arena off).
+# The model has one float32 input and one output. "list" also runs against version 0.1.0.
+import sys
+
+from onnxruntime import Session, SessionOptions, Buffer, FLOAT32
+
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcess() -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def K32GetProcessMemoryInfo(process: int, counters: list[u8], size: u32) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetTickCount64() -> int:
+    pass
+
+
+def _memory_mb(offset: int) -> int:
+    """PROCESS_MEMORY_COUNTERS: 8 peak working set, 56 private bytes."""
+    counters: list[u8] = bytearray(72)
+    K32GetProcessMemoryInfo(GetCurrentProcess(), counters, u32(72))
+    return counters.read_u64_le(offset) // 1048576
+
+
+def main() -> None:
+    dll: str = sys.argv[1]
+    path: str = sys.argv[2]
+    mode: str = sys.argv[3]
+    runs: int = int(sys.argv[4])
+    threads: int = int(sys.argv[5])
+    shape: list[int] = []
+    for part in sys.argv[6].split(","):
+        shape.append(int(part))
+    count: int = 1
+    for d in shape:
+        count *= d
+    data: list[float] = []
+    for i in range(count):
+        data.append(float(i % 101) / 101.0 - 0.5)
+    options: SessionOptions = SessionOptions()
+    if mode == "noarena":
+        options.cpu_arena = False
+    session: Session = Session(dll, path, threads, options)
+    name: str = session.input_names[0] + ""
+    x: Buffer = Buffer(name, FLOAT32, shape)
+    first: list[Buffer] = []
+    first.append(x)
+    x.set_floats(data)
+    made: list[Buffer] = session.run_buffers(first)
+    y: Buffer = Buffer(made[0].name, made[0].dtype, made[0].shape)
+    made[0].close()
+    outputs: list[Buffer] = []
+    outputs.append(y)
+    started: int = GetTickCount64()
+    total: float = 0.0
+    for r in range(runs):
+        session.run_into(first, outputs)
+        total += y.get_floats(0, 1)[0]
+    print(mode, (GetTickCount64() - started) // runs, "ms/run", "check", total)
+    x.close()
+    y.close()
+    session.close()
+    print("peak MB", _memory_mb(8), "after close MB", _memory_mb(56))
+
+
+main()

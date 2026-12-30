@@ -1,0 +1,308 @@
+# Tensors in native memory. A Buffer is handed to ONNX Runtime as it is (no copy), and can be
+# reused for any number of runs.
+import mem
+
+from onnxruntime._api import CREATE_TENSOR, RELEASE_VALUE, call_p, call_create_tensor
+from onnxruntime._native import OrtError, slot, check
+
+# ONNXTensorElementDataType
+FLOAT32: int = 1
+UINT8: int = 2
+INT8: int = 3
+UINT16: int = 4
+INT16: int = 5
+INT32: int = 6
+INT64: int = 7
+BOOL: int = 9
+FLOAT16: int = 10
+FLOAT64: int = 11
+UINT32: int = 12
+UINT64: int = 13
+BFLOAT16: int = 16
+
+
+def dtype_size(dtype: int) -> int:
+    """Bytes of one element; 0 for a type this module does not handle (strings, complex)."""
+    if dtype == FLOAT32 or dtype == INT32 or dtype == UINT32:
+        return 4
+    if dtype == INT64 or dtype == UINT64 or dtype == FLOAT64:
+        return 8
+    if dtype == FLOAT16 or dtype == BFLOAT16 or dtype == INT16 or dtype == UINT16:
+        return 2
+    if dtype == UINT8 or dtype == INT8 or dtype == BOOL:
+        return 1
+    return 0
+
+
+def dtype_name(dtype: int) -> str:
+    names: list[str] = ["undefined", "float32", "uint8", "int8", "uint16", "int16", "int32", "int64",
+                        "string", "bool", "float16", "float64", "uint32", "uint64", "complex64",
+                        "complex128", "bfloat16"]
+    if dtype < 0 or dtype >= len(names):
+        return "type " + str(dtype)
+    return names[dtype] + ""
+
+
+def is_float_type(dtype: int) -> bool:
+    return dtype == FLOAT32 or dtype == FLOAT16 or dtype == FLOAT64 or dtype == BFLOAT16
+
+
+def _f32_bits(value: float, cell: int) -> int:
+    mem.write_f32(cell, value)
+    return mem.read_u32(cell)
+
+
+def _to_half(bits: int) -> int:
+    """float32 bits to float16 bits, rounding to nearest even."""
+    sign: int = (bits >> 16) & 32768
+    exponent: int = (bits >> 23) & 255
+    mantissa: int = bits & 8388607
+    if exponent == 255:
+        if mantissa != 0:
+            return sign | 32256
+        return sign | 31744
+    e: int = exponent - 112
+    if e >= 31:
+        return sign | 31744
+    shift: int = 13
+    if e <= 0:
+        if e < -10:
+            return sign
+        mantissa = mantissa | 8388608
+        shift = 14 - e
+        e = 0
+    half: int = (e << 10) | (mantissa >> shift)
+    rest: int = mantissa & ((1 << shift) - 1)
+    middle: int = 1 << (shift - 1)
+    if rest > middle or (rest == middle and (half & 1) == 1):
+        half += 1  # may carry into the exponent, which is the right result
+    return sign | half
+
+
+def _from_half(half: int) -> float:
+    exponent: int = (half >> 10) & 31
+    mantissa: int = half & 1023
+    value: float = 0.0
+    if exponent == 0:
+        value = float(mantissa) / 16777216.0
+    elif exponent == 31:
+        value = float("inf")
+        if mantissa != 0:
+            value = float("nan")
+    elif exponent >= 25:
+        value = float((1024 + mantissa) << (exponent - 25))
+    else:
+        value = float(1024 + mantissa) / float(1 << (25 - exponent))
+    if half & 32768:
+        return -value
+    return value
+
+
+class Buffer:
+    """A named tensor whose elements live in native memory at `data`, row-major.
+
+    `shape` must not change after construction. `data` may be read and written directly with `mem`
+    (or `mem.copy`d from another buffer); the accessors below convert from and to Tigr lists.
+    Call close() when done: the memory is not reclaimed otherwise."""
+
+    name: str
+    dtype: int
+    shape: list[int]
+    data: int
+    count: int
+    nbytes: int
+    _width: int
+    _owned: bool
+    _value: int
+    _release: int
+    _shape_block: int
+
+    def __init__(self, name: str, dtype: int, shape: list[int]) -> None:
+        """Zero-filled. Raises OrtError for an unsupported type or a negative dimension."""
+        self.name = name + ""
+        self.dtype = dtype
+        self.shape = []
+        self.data = 0
+        self.count = 1
+        self.nbytes = 0
+        self._width = dtype_size(dtype)
+        self._owned = True
+        self._value = 0
+        self._release = 0
+        self._shape_block = 0
+        if self._width == 0:
+            raise OrtError("unsupported element type " + dtype_name(dtype) + " of " + name)
+        for d in shape:
+            if d < 0:
+                raise OrtError("negative dimension in " + name)
+            self.shape.append(d)
+            self.count *= d
+        self.nbytes = self.count * self._width
+        self.data = mem.alloc(self.nbytes + 8)
+        mem.fill(self.data, 0, self.nbytes + 8)
+
+    def _adopt(self, value: int, data: int, release: int) -> None:
+        """Takes over an OrtValue that ONNX Runtime allocated (used by Session)."""
+        mem.free(self.data)
+        self.data = data
+        self._value = value
+        self._release = release
+        self._owned = False
+
+    def _ort_value(self, api: int, memory: int) -> int:
+        """The OrtValue over this buffer, made once."""
+        if self.data == 0:
+            raise OrtError("buffer " + self.name + " is closed")
+        if self._value != 0:
+            return self._value
+        rank: int = len(self.shape)
+        block: int = mem.alloc(rank * 8 + 16)
+        for i in range(rank):
+            mem.write_i64(block + i * 8, self.shape[i])
+        cell: int = block + rank * 8
+        mem.write_u64(cell, 0)
+        self._shape_block = block
+        check(api, call_create_tensor(slot(api, CREATE_TENSOR), memory, self.data, self.nbytes, block, rank,
+                                      i32(self.dtype), cell))
+        self._value = mem.read_u64(cell)
+        self._release = slot(api, RELEASE_VALUE)
+        return self._value
+
+    def close(self) -> None:
+        """Releases the memory. Safe to call twice."""
+        if self._value != 0:
+            call_p(self._release, self._value)
+            self._value = 0
+        if self._shape_block != 0:
+            mem.free(self._shape_block)
+            self._shape_block = 0
+        if self._owned and self.data != 0:
+            mem.free(self.data)
+        self.data = 0
+        self.count = 0
+        self.nbytes = 0
+
+    def _span(self, at: int, n: int) -> None:
+        if self.data == 0:
+            raise OrtError("buffer " + self.name + " is closed")
+        if at < 0 or n < 0 or at + n > self.count:
+            raise OrtError("out of range in buffer " + self.name)
+
+    def set_floats(self, values: list[float], at: int = 0) -> None:
+        """Writes `values` from element `at` on, converted to the element type."""
+        n: int = len(values)
+        self._span(at, n)
+        kind: int = self.dtype
+        if kind == FLOAT32:
+            p: int = self.data + at * 4
+            for i in range(n):
+                mem.write_f32(p + i * 4, values[i])
+        elif kind == FLOAT64:
+            for i in range(n):
+                mem.write_f64(self.data + (at + i) * 8, values[i])
+        elif kind == FLOAT16 or kind == BFLOAT16:
+            cell: int = mem.alloc(8)
+            for i in range(n):
+                bits: int = _f32_bits(values[i], cell)
+                if kind == FLOAT16:
+                    bits = _to_half(bits)
+                else:
+                    bits = (bits + 32767 + ((bits >> 16) & 1)) >> 16
+                mem.write_u16(self.data + (at + i) * 2, bits & 65535)
+            mem.free(cell)
+        else:
+            raise OrtError("buffer " + self.name + " holds " + dtype_name(kind) + ", not floats")
+
+    def get_floats(self, at: int = 0, n: int = -1) -> list[float]:
+        """`n` elements (all the rest by default) of a floating-point buffer."""
+        if n < 0:
+            n = self.count - at
+        self._span(at, n)
+        out: list[float] = []
+        out.resize(n)
+        kind: int = self.dtype
+        if kind == FLOAT32:
+            p: int = self.data + at * 4
+            for i in range(n):
+                out[i] = mem.read_f32(p + i * 4)
+        elif kind == FLOAT64:
+            for i in range(n):
+                out[i] = mem.read_f64(self.data + (at + i) * 8)
+        elif kind == FLOAT16:
+            for i in range(n):
+                out[i] = _from_half(mem.read_u16(self.data + (at + i) * 2))
+        elif kind == BFLOAT16:
+            cell: int = mem.alloc(8)
+            for i in range(n):
+                mem.write_u32(cell, mem.read_u16(self.data + (at + i) * 2) << 16)
+                out[i] = mem.read_f32(cell)
+            mem.free(cell)
+        else:
+            raise OrtError("buffer " + self.name + " holds " + dtype_name(kind) + ", not floats")
+        return out
+
+    def set_ints(self, values: list[int], at: int = 0) -> None:
+        """Writes `values` from element `at` on; bool buffers store 0 or 1."""
+        n: int = len(values)
+        self._span(at, n)
+        if is_float_type(self.dtype):
+            raise OrtError("buffer " + self.name + " holds " + dtype_name(self.dtype) + ", not integers")
+        width: int = self._width
+        p: int = self.data + at * width
+        if width == 8:
+            for i in range(n):
+                mem.write_i64(p + i * 8, values[i])
+        elif width == 4:
+            for i in range(n):
+                mem.write_u32(p + i * 4, values[i] & 4294967295)
+        elif width == 2:
+            for i in range(n):
+                mem.write_u16(p + i * 2, values[i] & 65535)
+        elif self.dtype == BOOL:
+            for i in range(n):
+                flag: int = 0
+                if values[i] != 0:
+                    flag = 1
+                mem.write_u8(p + i, flag)
+        else:
+            for i in range(n):
+                mem.write_u8(p + i, values[i] & 255)
+
+    def get_ints(self, at: int = 0, n: int = -1) -> list[int]:
+        """`n` elements (all the rest by default) of an integer or bool buffer. uint64 values of
+        2^63 and above read as negative."""
+        if n < 0:
+            n = self.count - at
+        self._span(at, n)
+        kind: int = self.dtype
+        if is_float_type(kind):
+            raise OrtError("buffer " + self.name + " holds " + dtype_name(kind) + ", not integers")
+        out: list[int] = []
+        out.resize(n)
+        width: int = self._width
+        p: int = self.data + at * width
+        for i in range(n):
+            v: int = 0
+            if width == 8:
+                v = mem.read_i64(p + i * 8)
+            elif width == 4:
+                v = mem.read_u32(p + i * 4)
+                if kind == INT32 and v >= 2147483648:
+                    v -= 4294967296
+            elif width == 2:
+                v = mem.read_u16(p + i * 2)
+                if kind == INT16 and v >= 32768:
+                    v -= 65536
+            else:
+                v = mem.read_u8(p + i)
+                if kind == INT8 and v >= 128:
+                    v -= 256
+            out[i] = v
+        return out
+
+    def copy_from(self, other: Buffer) -> None:
+        """Copies the elements of a buffer of the same type and size."""
+        if other.dtype != self.dtype or other.nbytes != self.nbytes:
+            raise OrtError("buffers " + self.name + " and " + other.name + " differ in type or size")
+        self._span(0, self.count)
+        mem.copy(self.data, other.data, self.nbytes)

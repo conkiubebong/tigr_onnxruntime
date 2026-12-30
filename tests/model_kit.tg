@@ -1,0 +1,113 @@
+# Shared by the tests: a minimal ONNX writer, file output and process memory.
+import sys
+
+from onnxruntime import FLOAT32
+
+# --- a minimal protobuf writer for the ONNX file ---
+
+def varint(out: list[u8], value: int) -> None:
+    v: int = value
+    while v >= 128:
+        out.append(u8((v & 127) | 128))
+        v >>= 7
+    out.append(u8(v))
+
+
+def put_int(out: list[u8], field: int, value: int) -> None:
+    varint(out, field << 3)
+    varint(out, value)
+
+
+def put_bytes(out: list[u8], field: int, data: list[u8]) -> None:
+    varint(out, (field << 3) | 2)
+    varint(out, len(data))
+    for b in data:
+        out.append(b)
+
+
+def put_text(out: list[u8], field: int, text: str) -> None:
+    raw: list[u8] = text.encode_utf8z()
+    raw.pop()
+    put_bytes(out, field, raw)
+
+
+def require(ok: bool, what: str) -> None:
+    if not ok:
+        print("FAIL:", what)
+        sys.exit(1)
+
+
+@extern("C", dll="kernel32.dll")
+def CreateFileW(path: list[u16], access: u32, share: u32, security: int, how: u32, flags: u32, template: int) -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def WriteFile(h: int, buf: list[u8], n: u32, written: list[u32], ov: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def CloseHandle(handle: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcess() -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def K32GetProcessMemoryInfo(process: int, counters: list[u8], size: u32) -> i32:
+    pass
+
+
+def private_bytes() -> int:
+    counters: list[u8] = bytearray(72)
+    K32GetProcessMemoryInfo(GetCurrentProcess(), counters, u32(72))
+    return counters.read_u64_le(56)
+
+
+def write_file(path: str, data: list[u8]) -> None:
+    # GENERIC_WRITE, CREATE_ALWAYS
+    file: int = CreateFileW(path.encode_utf16z(), u32(0x40000000), u32(0), 0, u32(2), u32(0), 0)
+    require(file != -1, "cannot create " + path)
+    done: list[u32] = [u32(0)]
+    WriteFile(file, data, u32(len(data)), done, 0)
+    CloseHandle(file)
+    require(int(done[0]) == len(data), "short write")
+
+
+def value_info(graph: list[u8], field: int, name: str, elem: int, dynamic: bool) -> None:
+    dim: list[u8] = []
+    if dynamic:
+        put_text(dim, 2, "n")
+    else:
+        put_int(dim, 1, 1)
+    shape: list[u8] = []
+    put_bytes(shape, 1, dim)
+    tensor: list[u8] = []
+    put_int(tensor, 1, elem)
+    put_bytes(tensor, 2, shape)
+    kind: list[u8] = []
+    put_bytes(kind, 1, tensor)
+    info: list[u8] = []
+    put_text(info, 1, name)
+    put_bytes(info, 2, kind)
+    put_bytes(graph, field, info)
+
+
+def node_of(graph: list[u8], op: str, a: str, b: str, out: str, to: int) -> None:
+    node: list[u8] = []
+    put_text(node, 1, a)
+    if b != "":
+        put_text(node, 1, b)
+    put_text(node, 2, out)
+    put_text(node, 4, op)
+    if to != 0:
+        attribute: list[u8] = []
+        put_text(attribute, 1, "to")
+        put_int(attribute, 3, to)
+        put_int(attribute, 20, 2)
+        put_bytes(node, 5, attribute)
+    put_bytes(graph, 1, node)

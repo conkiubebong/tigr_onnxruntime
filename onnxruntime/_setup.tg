@@ -1,0 +1,151 @@
+# Turns a SessionOptions into an OrtSessionOptions.
+import mem
+
+from onnxruntime._api import CREATE_SESSION_OPTIONS, SET_OPTIMIZED_PATH, SET_EXECUTION_MODE, DISABLE_MEM_PATTERN
+from onnxruntime._api import DISABLE_CPU_ARENA, SET_LOG_SEVERITY, SET_OPTIMIZATION, SET_INTRA, SET_INTER
+from onnxruntime._api import FIX_DIMENSION, ADD_CONFIG, AVAILABLE_PROVIDERS, RELEASE_PROVIDERS, PROVIDER_API
+from onnxruntime._api import APPEND_CUDA_V2, CREATE_CUDA_OPTIONS, UPDATE_CUDA_OPTIONS, RELEASE_CUDA_OPTIONS
+from onnxruntime._api import APPEND_PROVIDER, RELEASE_OPTIONS, API_VERSION
+from onnxruntime._api import call_p, call_pp, call_ppp, call_pppp, call_ppppp, call_p_i, call_p_path, call_provider_api
+from onnxruntime._native import OrtError, c_string, c_alloc, slot, check
+from onnxruntime.options import SessionOptions, Provider
+
+
+def list_providers(api: int) -> list[str]:
+    """The execution providers this DLL was built with."""
+    cells: int = mem.alloc(16)
+    mem.fill(cells, 0, 16)
+    out: list[str] = []
+    try:
+        check(api, call_pp(slot(api, AVAILABLE_PROVIDERS), cells, cells + 8))
+        names: int = mem.read_u64(cells)
+        count: int = mem.read_u32(cells + 8)
+        for i in range(count):
+            out.append(c_string(mem.read_u64(names + i * 8)))
+        call_p_i(slot(api, RELEASE_PROVIDERS), names, i32(count))
+    finally:
+        mem.free(cells)
+    return out
+
+
+def _pairs(keys: list[str], values: list[str]) -> int:
+    """One block: n key pointers then n value pointers. Free with _free_pairs."""
+    n: int = len(keys)
+    block: int = mem.alloc(n * 16 + 8)
+    for i in range(n):
+        mem.write_u64(block + i * 8, c_alloc(keys[i]))
+        mem.write_u64(block + (n + i) * 8, c_alloc(values[i]))
+    return block
+
+
+def _free_pairs(block: int, n: int) -> None:
+    for i in range(n * 2):
+        mem.free(mem.read_u64(block + i * 8))
+    mem.free(block)
+
+
+def _append(api: int, handle: int, p: Provider) -> None:
+    cell: int = mem.alloc(8)
+    mem.write_u64(cell, 0)
+    try:
+        if p.name == "CUDA":
+            check(api, call_p(slot(api, CREATE_CUDA_OPTIONS), cell))
+            cuda: int = mem.read_u64(cell)
+            keys: list[str] = ["device_id"]
+            values: list[str] = [str(p.device)]
+            block: int = _pairs(keys, values)
+            try:
+                check(api, call_pppp(slot(api, UPDATE_CUDA_OPTIONS), cuda, block, block + 8, 1))
+                check(api, call_pp(slot(api, APPEND_CUDA_V2), handle, cuda))
+            finally:
+                _free_pairs(block, 1)
+                call_p(slot(api, RELEASE_CUDA_OPTIONS), cuda)
+        elif p.name == "DML":
+            check(api, call_provider_api(slot(api, PROVIDER_API), "DML".encode_utf8z(), u32(API_VERSION), cell))
+            table: int = mem.read_u64(cell)
+            if table == 0:
+                raise OrtError("this DLL has no DirectML provider")
+            # OrtDmlApi.SessionOptionsAppendExecutionProvider_DML is its first entry
+            check(api, call_p_i(mem.read_u64(table), handle, i32(p.device)))
+        else:
+            n: int = len(p.keys)
+            if len(p.values) != n:
+                raise OrtError("provider " + p.name + ": keys and values differ in length")
+            name: int = c_alloc(p.name)
+            block: int = _pairs(p.keys, p.values)
+            try:
+                check(api, call_ppppp(slot(api, APPEND_PROVIDER), handle, name, block, block + n * 8, n))
+            finally:
+                _free_pairs(block, n)
+                mem.free(name)
+    finally:
+        mem.free(cell)
+
+
+def _fill(api: int, handle: int, o: SessionOptions, threads: int, used: list[str]) -> None:
+    intra: int = o.intra_threads
+    if threads > 0:
+        intra = threads
+    if intra > 0:
+        check(api, call_p_i(slot(api, SET_INTRA), handle, i32(intra)))
+    check(api, call_p_i(slot(api, SET_INTER), handle, i32(o.inter_threads)))
+    check(api, call_p_i(slot(api, SET_OPTIMIZATION), handle, i32(o.optimization)))
+    check(api, call_p_i(slot(api, SET_LOG_SEVERITY), handle, i32(o.log_severity)))
+    parallel: bool = o.parallel
+    pattern: bool = o.memory_pattern
+    for i in range(len(o.providers)):
+        if o.providers[i].name == "DML":
+            available: list[str] = list_providers(api)
+            if "DmlExecutionProvider" in available:
+                parallel = False
+                pattern = False
+    if parallel:
+        check(api, call_p_i(slot(api, SET_EXECUTION_MODE), handle, i32(1)))
+    if not pattern:
+        check(api, call_p(slot(api, DISABLE_MEM_PATTERN), handle))
+    if not o.cpu_arena:
+        check(api, call_p(slot(api, DISABLE_CPU_ARENA), handle))
+    if o.optimized_model_path != "":
+        check(api, call_p_path(slot(api, SET_OPTIMIZED_PATH), handle, o.optimized_model_path.encode_utf16z()))
+    for i in range(len(o.config_keys)):
+        key: int = c_alloc(o.config_keys[i])
+        value: int = c_alloc(o.config_values[i])
+        try:
+            check(api, call_ppp(slot(api, ADD_CONFIG), handle, key, value))
+        finally:
+            mem.free(key)
+            mem.free(value)
+    for i in range(len(o.dimension_names)):
+        name: int = c_alloc(o.dimension_names[i])
+        try:
+            check(api, call_ppp(slot(api, FIX_DIMENSION), handle, name, o.dimension_values[i]))
+        finally:
+            mem.free(name)
+    for i in range(len(o.providers)):
+        p: Provider = o.providers[i]
+        try:
+            _append(api, handle, p)
+            used.append(p.name + "")
+        except OrtError as e:
+            if p.required:
+                raise OrtError("provider " + p.name + ": " + e.message)
+    used.append("CPU")
+
+
+def make_options(api: int, o: SessionOptions, threads: int, used: list[str]) -> int:
+    """An OrtSessionOptions for `o` (release it with RELEASE_OPTIONS). `used` gets the providers
+    that were appended."""
+    cell: int = mem.alloc(8)
+    try:
+        check(api, call_p(slot(api, CREATE_SESSION_OPTIONS), cell))
+        handle: int = mem.read_u64(cell)
+        done: bool = False
+        try:
+            _fill(api, handle, o, threads, used)
+            done = True
+            return handle
+        finally:
+            if not done:
+                call_p(slot(api, RELEASE_OPTIONS), handle)
+    finally:
+        mem.free(cell)
