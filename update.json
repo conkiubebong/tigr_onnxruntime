@@ -1,6 +1,6 @@
 {
   "name": "tigr_onnxruntime",
-  "description": "ONNX Runtime over FFI for Tigr: multi input/output float32 and int64 inference, with Piper voice synthesis.",
+  "description": "ONNX Runtime over FFI for Tigr: inference with native buffers, all fixed-size element types and session options, with Piper voice synthesis.",
   "summary": "Run ONNX models on the CPU through a caller-supplied onnxruntime.dll; includes Piper TTS inference from phoneme ids.",
   "domain": "math-data",
   "use_when": "Run an ONNX model or a Piper voice from Tigr without Python.",
@@ -12,8 +12,14 @@
     "tts",
     "ffi"
   ],
-  "latest": "v0.1.0",
+  "latest": "v0.2.0",
   "versions": {
+    "v0.2.0": {
+      "url": "https://github.com/conkiubebong/tigr_onnxruntime/releases/download/v0.2.0/tigr_onnxruntime-v0.2.0.zip",
+      "sha256": "6c990d5f6e33cb9d251ddb0f3c368292c0baf9057e215258300f764f993189fa",
+      "date": "2026-12-30",
+      "dependencies": {}
+    },
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr_onnxruntime/releases/download/v0.1.0/tigr_onnxruntime-v0.1.0.zip",
       "sha256": "0764ef820e046648b77ed9e56edbade8cdfe3afab050bfa245260794e7bc6517",
