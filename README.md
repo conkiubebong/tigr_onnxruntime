@@ -8,7 +8,8 @@ ONNX Runtime for Tigr over FFI, on the CPU, plus inference for a Piper voice. Wi
   `Tensor` (0.1.0) still works with Tigr lists.
 - Session options (threads, graph optimisation, CPU arena) and execution providers.
 
-The 0.1.0 release has only the `Tensor` API; the rest is not released yet.
+Version 0.2.0 added `Buffer`, the other element types, metadata, options and providers; the 0.1.0 API is
+unchanged.
 
 The repository contains no DLL and no model: get `onnxruntime.dll` and a voice yourself.
 
@@ -18,7 +19,7 @@ The repository contains no DLL and no model: get `onnxruntime.dll` and a voice y
 daomai install tigr_onnxruntime
 ```
 
-Tested with DaoMai 0.2.68 and ONNX Runtime 1.29.
+Tested with DaoMai 0.2.69 and ONNX Runtime 1.29.
 
 ## Quick start
 
@@ -38,5 +39,5 @@ the tests.
 ## Licence
 
 MIT OR Apache-2.0, at your option: `onnxruntime/LICENSE-MIT` and `onnxruntime/LICENSE-APACHE`.
-ONNX Runtime, Piper voices and their data sets have their own licences; see
+ONNX Runtime, the models you load, Piper voices and their data sets have their own licences; see
 `onnxruntime/LICENSE-UPSTREAM`.
